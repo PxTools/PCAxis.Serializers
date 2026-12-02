@@ -60,7 +60,7 @@ namespace UnitTests.Parquet
             Assert.AreEqual(numberOfColsInPx, numberOfColsInParq, $"Mismatch in column number for {fileNameWithoutExtension}.parquet.");
         }
 
-        [TestMethod, Description("Tests correct ordering of time variable (pxfile: 16216.px)")]
+        [TestMethod, Description("Tests correct ordering of time variable (pxfile: 14216.px)")]
         [DeploymentItem("TestFiles/14216.px")]
         public async Task TestTimeVariableOrdering()
         {

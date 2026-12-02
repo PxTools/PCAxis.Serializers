@@ -153,6 +153,75 @@ namespace UnitTests.Parquet
             }
         }
 
+        [TestMethod, Description("A generated column name that collides with another column (e.g. a content variable code that matches a stub variable name) must fail fast with a clear error.")]
+        public void Serialize_DuplicateColumnName_ThrowsClearError()
+        {
+            var meta = new PXMeta();
+
+            // Content variable FOLKMEASURE (code FOLK) -> columns "FOLK_2023", "FOLK_2024".
+            var content = new Variable("FOLKMEASURE", "FOLK", PlacementType.Heading, 0)
+            {
+                IsContentVariable = true
+            };
+            foreach (string code in new[] { "2023", "2024" })
+            {
+                var value = new Value(code);
+                PaxiomUtil.SetCode(value, code);
+                content.Values.Add(value);
+            }
+            meta.AddVariable(content);
+            meta.ContentVariable = content;
+
+            // Stub variable whose name collides with the first generated content column.
+            var stub = new Variable("FOLK_2023", PlacementType.Stub);
+            for (int i = 0; i < 2; i++)
+            {
+                string code = $"s{i}";
+                var value = new Value(code);
+                PaxiomUtil.SetCode(value, code);
+                stub.Values.Add(value);
+            }
+            meta.AddVariable(stub);
+
+            var model = new PXModel(meta, new PXData());
+            model.Data.SetMatrixSize(2, 2);
+
+            var serializer = new ParquetSerializer();
+            using var stream = new MemoryStream();
+
+            InvalidOperationException ex = Assert.ThrowsExactly<InvalidOperationException>(
+                () => serializer.Serialize(model, stream));
+            Assert.Contains("FOLK_2023", ex.Message, "Error message must name the offending column.");
+        }
+
+        [TestMethod, Description("Two time variables would both emit a 'timestamp' column; that collision must fail fast with a clear error.")]
+        public void Serialize_TwoTimeVariables_ThrowsClearError()
+        {
+            var meta = new PXMeta();
+
+            foreach (string name in new[] { "AAR", "MAANED" })
+            {
+                var timeVariable = new Variable(name, PlacementType.Stub) { IsTime = true };
+                foreach (string code in new[] { "2023", "2024" })
+                {
+                    var value = new Value(code);
+                    PaxiomUtil.SetCode(value, code);
+                    timeVariable.Values.Add(value);
+                }
+                meta.AddVariable(timeVariable);
+            }
+
+            var model = new PXModel(meta, new PXData());
+            model.Data.SetMatrixSize(4, 1);
+
+            var serializer = new ParquetSerializer();
+            using var stream = new MemoryStream();
+
+            InvalidOperationException ex = Assert.ThrowsExactly<InvalidOperationException>(
+                () => serializer.Serialize(model, stream));
+            Assert.Contains("timestamp", ex.Message, "Error message must name the offending column.");
+        }
+
         /// <summary>
         /// Builds a minimal PXModel with a single stub variable and no content
         /// variable. Data cells are left at their default value (0.0), which is

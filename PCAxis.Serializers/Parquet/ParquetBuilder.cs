@@ -195,10 +195,13 @@ namespace PCAxis.Serializers.Parquet
         private ParquetSchema CreateSchema()
         {
             var dataFields = new List<DataField>();
+            var usedColumnNames = new HashSet<string>(StringComparer.Ordinal);
 
             for (int i = 0; i < this.variables.Length; i++)
             {
                 var variable = this.variables[i];
+                int before = dataFields.Count;
+
                 if (variable.IsContentVariable && variable.Values.Count > 1)
                 {
                     AddContentVariableFields(dataFields, variable);
@@ -206,6 +209,21 @@ namespace PCAxis.Serializers.Parquet
                 else
                 {
                     AddNonContentVariableFields(dataFields, variable);
+                }
+
+                // Fail fast on empty or colliding generated column names (e.g. a
+                // content variable code that matches another variable's name, or
+                // two time variables both emitting a "timestamp" column) instead
+                // of producing an invalid schema.
+                for (int k = before; k < dataFields.Count; k++)
+                {
+                    string columnName = dataFields[k].Name;
+                    if (string.IsNullOrWhiteSpace(columnName) || !usedColumnNames.Add(columnName))
+                    {
+                        throw new InvalidOperationException(
+                            $"Generated Parquet column name '{columnName}' for variable '{variable.Name}' " +
+                            "is empty or duplicates an existing column. Variable names and codes must be unique and non-empty.");
+                    }
                 }
             }
 
@@ -276,11 +294,11 @@ namespace PCAxis.Serializers.Parquet
 
                 if (variable.IsContentVariable && variable.Values.Count > 0)
                 {
-                    PopulateContentVariableRow(index, row, variable);
+                    PopulateContentVariableRow(index, row, variable, i);
                 }
                 else
                 {
-                    PopulateNonContentVariableRow(index, row, variable);
+                    PopulateNonContentVariableRow(index, row, variable, i);
                 }
             }
 
@@ -292,7 +310,8 @@ namespace PCAxis.Serializers.Parquet
         /// <param name="index"></param>
         /// <param name="row"></param>
         /// <param name="variable"></param>
-        private void PopulateContentVariableRow(int[] index, object[] row, Variable variable)
+        /// <param name="varPos">The position of the variable in the variable list.</param>
+        private void PopulateContentVariableRow(int[] index, object[] row, Variable variable, int varPos)
         {
             for (int j = 0; j < variable.Values.Count; j++)
             {
@@ -318,7 +337,6 @@ namespace PCAxis.Serializers.Parquet
                 // multi-dimensional index, setting the content variable coordinate to j,
                 // and converting to the linear data index. This avoids assumptions about
                 // dimension ordering or stride between content values.
-                int varPos = Array.IndexOf(this.variables, variable);
                 int[] indexForValue = (int[])index.Clone();
                 indexForValue[varPos] = j;
                 int dataIndexForValue = GetDataIndex(indexForValue, this.variableValueCounts);
@@ -350,9 +368,10 @@ namespace PCAxis.Serializers.Parquet
         /// <param name="index"></param>
         /// <param name="row"></param>
         /// <param name="variable"></param>
-        private void PopulateNonContentVariableRow(int[] index, object[] row, Variable variable)
+        /// <param name="varPos">The position of the variable in the variable list.</param>
+        private void PopulateNonContentVariableRow(int[] index, object[] row, Variable variable, int varPos)
         {
-            var value = variable.Values[index[Array.IndexOf(this.variables, variable)]].Code;
+            var value = variable.Values[index[varPos]].Code;
 
             if (variable.IsTime)
             {
@@ -360,7 +379,7 @@ namespace PCAxis.Serializers.Parquet
                 // when the codes and values are not sorted ascending
                 if (variable.Values.IsCodesFictional)
                 {
-                    value = variable.Values[index[Array.IndexOf(this.variables, variable)]].Value;
+                    value = variable.Values[index[varPos]].Value;
                 }
                 row[this.fieldIndexMap[variable.Name]] = value;
                 row[this.fieldIndexMap["timestamp"]] = ParseTimeScale(value, variable.TimeScale);
@@ -381,8 +400,12 @@ namespace PCAxis.Serializers.Parquet
         /// <exception cref="ArgumentException">Thrown if an invalid TimeScaleType or value is provided.</exception>
         private DateTime ParseTimeScale(string value, TimeScaleType timeScaleType)
         {
+            // Cache per time scale as well, so the same value string under two
+            // different time scales can never collide in the cache.
+            string cacheKey = timeScaleType + "|" + value;
+
             // Check cache first
-            if (parseCache.TryGetValue(value, out DateTime cachedDate))
+            if (parseCache.TryGetValue(cacheKey, out DateTime cachedDate))
             {
                 return cachedDate;
             }
@@ -409,7 +432,7 @@ namespace PCAxis.Serializers.Parquet
                     throw new ArgumentException("Invalid TimeScaleType or value.");
             }
 
-            parseCache[value] = parsedDate;
+            parseCache[cacheKey] = parsedDate;
             return parsedDate;
         }
 
