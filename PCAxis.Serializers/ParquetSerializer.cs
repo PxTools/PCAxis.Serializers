@@ -21,8 +21,10 @@ namespace PCAxis.Serializers
         /// split into several row groups so readers can process them in parallel
         /// and the serializer only needs to buffer one chunk of rows at a time.
         /// Internal so tests can exercise the chunking with a small value.
+        /// Instance state: the setting must never be shared across serializer
+        /// instances (tests run classes in parallel).
         /// </summary>
-        internal static int RowsPerRowGroup = 100_000;
+        internal int RowsPerRowGroup { get; set; } = 100_000;
 
         /// <summary>
         /// Serializes the PXModel to a Parquet file at the specified path.

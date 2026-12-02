@@ -14,6 +14,12 @@ using PCAxis.Serializers;
 
 namespace UnitTests.Parquet
 {
+    // DoNotParallelize: these tests build and pivot PX models via PXFileBuilder
+    // and ParquetBuilder. PCAxis has shared state that is not safe under
+    // concurrent builds (see also the DoNotParallelize guard on
+    // UnitTests/JsonStat/TestAllFiles), and the corpus tests must not race with
+    // the defensive tests on the shared output directory.
+    [DoNotParallelize]
     [TestClass]
     [DeploymentItem("TestFiles", "TestFiles")]
     public class ParquetSerializationIntegrationTests

@@ -20,6 +20,7 @@ namespace UnitTests.Parquet
     /// signalling, immutability of the input model, async parity and row-group
     /// chunking.
     /// </summary>
+    [DoNotParallelize]
     [TestClass]
     public class ParquetDefensiveTests
     {
@@ -115,42 +116,36 @@ namespace UnitTests.Parquet
         [TestMethod, Description("Tables larger than the row-group chunk size must be split into several Parquet row groups without losing data.")]
         public async Task Serialize_LargeTable_SplitsIntoRowGroupsAndKeepsAllData()
         {
-            int originalChunkSize = ParquetSerializer.RowsPerRowGroup;
-            try
+            // The chunk size is instance state; no static to restore, safe under
+            // parallel test execution.
+            var serializer = new ParquetSerializer { RowsPerRowGroup = 3 };
+            PXModel model = CreateModelWithoutContentVariable(7, 7);
+
+            using var stream = new MemoryStream();
+            serializer.Serialize(model, stream);
+            stream.Position = 0;
+
+            using ParquetReader reader = await ParquetReader.CreateAsync(stream);
+            Assert.AreEqual(3, reader.RowGroupCount, "7 rows with a chunk size of 3 should yield 3 row groups.");
+
+            var groupSizes = new List<long>();
+            for (int i = 0; i < reader.RowGroupCount; i++)
             {
-                ParquetSerializer.RowsPerRowGroup = 3;
-                PXModel model = CreateModelWithoutContentVariable(7, 7);
-
-                using var stream = new MemoryStream();
-                new ParquetSerializer().Serialize(model, stream);
-                stream.Position = 0;
-
-                using ParquetReader reader = await ParquetReader.CreateAsync(stream);
-                Assert.AreEqual(3, reader.RowGroupCount, "7 rows with a chunk size of 3 should yield 3 row groups.");
-
-                var groupSizes = new List<long>();
-                for (int i = 0; i < reader.RowGroupCount; i++)
-                {
-                    using ParquetRowGroupReader rowGroup = reader.OpenRowGroupReader(i);
-                    groupSizes.Add(rowGroup.RowCount);
-                }
-                CollectionAssert.AreEqual(new long[] { 3, 3, 1 }, groupSizes, "Row group sizes.");
-
-                // All data must survive the split: stub codes r0..r6 in row order.
-                DataField regionField = reader.Schema.GetDataFields().First(f => f.Name == "REGION");
-                var codes = new List<string>();
-                for (int i = 0; i < reader.RowGroupCount; i++)
-                {
-                    using ParquetRowGroupReader rowGroup = reader.OpenRowGroupReader(i);
-                    DataColumn column = await rowGroup.ReadColumnAsync(regionField);
-                    codes.AddRange(column.Data.Cast<string>());
-                }
-                CollectionAssert.AreEqual(new[] { "r0", "r1", "r2", "r3", "r4", "r5", "r6" }, codes, "Stub codes across row groups.");
+                using ParquetRowGroupReader rowGroup = reader.OpenRowGroupReader(i);
+                groupSizes.Add(rowGroup.RowCount);
             }
-            finally
+            CollectionAssert.AreEqual(new long[] { 3, 3, 1 }, groupSizes, "Row group sizes.");
+
+            // All data must survive the split: stub codes r0..r6 in row order.
+            DataField regionField = reader.Schema.GetDataFields().First(f => f.Name == "REGION");
+            var codes = new List<string>();
+            for (int i = 0; i < reader.RowGroupCount; i++)
             {
-                ParquetSerializer.RowsPerRowGroup = originalChunkSize;
+                using ParquetRowGroupReader rowGroup = reader.OpenRowGroupReader(i);
+                DataColumn column = await rowGroup.ReadColumnAsync(regionField);
+                codes.AddRange(column.Data.Cast<string>());
             }
+            CollectionAssert.AreEqual(new[] { "r0", "r1", "r2", "r3", "r4", "r5", "r6" }, codes, "Stub codes across row groups.");
         }
 
         [TestMethod, Description("A generated column name that collides with another column (e.g. a content variable code that matches a stub variable name) must fail fast with a clear error.")]
