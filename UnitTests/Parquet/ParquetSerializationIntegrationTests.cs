@@ -108,6 +108,14 @@ namespace UnitTests.Parquet
                 }
             }
 
+            if (model.Meta.ContentVariable == null)
+            {
+                // Models without a content variable get a synthesized single-value
+                // content pair ("value" + "value_symbol"), built locally by the
+                // serializer without modifying the model.
+                numberOfCols += 2;
+            }
+
             return numberOfCols;
         }
 
