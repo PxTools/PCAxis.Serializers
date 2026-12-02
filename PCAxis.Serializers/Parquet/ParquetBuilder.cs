@@ -16,6 +16,19 @@ namespace PCAxis.Serializers.Parquet
         private readonly Dictionary<string, DateTime> parseCache = new Dictionary<string, DateTime>();
         private readonly Dictionary<double, string> dataSymbolMap;
 
+        // All variables of the pivoted model, plus a locally synthesized content
+        // variable when the model has none. The synthesized variable is never
+        // added to the caller's PXMeta.
+        private readonly Variable[] variables;
+
+        private readonly double[] data;
+        private readonly int[] variableValueCounts;
+        private readonly bool[] isContentMulti;
+        private readonly int rowCount;
+        private readonly ParquetSchema schema;
+        private readonly DataField[] dataFields;
+        private readonly Dictionary<string, int> fieldIndexMap;
+
 
         /// <summary>
         /// Constructs a new instance of the ParquetBuilder class with the specified PXModel.
@@ -25,7 +38,30 @@ namespace PCAxis.Serializers.Parquet
         {
             this.model = ParquetBuilder.RearrangeValues(model);
             this.dataSymbolMap = BuildDataSymbolMap(model.Meta);
+            this.variables = ParquetBuilder.CreateVariableList(this.model);
+            this.variableValueCounts = this.variables.Select(v => v.Values.Count).ToArray();
+            this.isContentMulti = this.variables
+                .Select(v => v.IsContentVariable && v.Values.Count > 1)
+                .ToArray();
+            this.rowCount = ParquetBuilder.ComputeRowCount(this.variableValueCounts, this.isContentMulti);
+            this.data = ParquetBuilder.ReadData(this.model);
+            this.schema = this.CreateSchema();
+            this.dataFields = this.schema.GetDataFields();
+            this.fieldIndexMap = this.dataFields.Select((field, idx) => new { field.Name, idx })
+                                                .ToDictionary(x => x.Name, x => x.idx);
         }
+
+
+        /// <summary>
+        /// Gets the Parquet schema derived from the PXModel metadata.
+        /// </summary>
+        public ParquetSchema Schema => this.schema;
+
+
+        /// <summary>
+        /// Gets the total number of rows in the table.
+        /// </summary>
+        public int RowCount => this.rowCount;
 
 
         /// <summary>
@@ -50,57 +86,61 @@ namespace PCAxis.Serializers.Parquet
 
 
         /// <summary>
-        /// Populates Parquet columns based on the PXModel data and metadata.
+        /// Populates all Parquet columns based on the PXModel data and metadata.
         /// </summary>
         /// <returns>The populated Parquet data columns.</returns>
         public DataColumn[] PopulateColumns()
         {
-            int matrixSize = model.Data.MatrixColumnCount * model.Data.MatrixRowCount;
-            double[] data = new double[matrixSize];
-            int[] variableValueCounts = GetVariableValueCounts();
-            // Build a mask indicating which variables are multi-valued content variables.
-            bool[] isContentMulti = model.Meta.Variables
-                .Select(v => v.IsContentVariable && v.Values.Count > 1)
-                .ToArray();
+            return this.PopulateColumns(0, this.rowCount);
+        }
 
-            // Generate one logical row index per output row.
-            var indices = GenerateDataPointIndices(variableValueCounts, isContentMulti);
 
-            for (int m = 0; m < matrixSize; m++)
+        /// <summary>
+        /// Populates the Parquet columns for a window of rows. Called once per
+        /// row group by the serializer so large tables never need to be fully
+        /// buffered in memory.
+        /// </summary>
+        /// <param name="startRowIndex">The index of the first row to populate.</param>
+        /// <param name="rowCount">The number of rows to populate.</param>
+        /// <returns>The populated Parquet data columns for the requested rows.</returns>
+        public DataColumn[] PopulateColumns(int startRowIndex, int rowCount)
+        {
+            if (startRowIndex < 0 || startRowIndex > this.rowCount)
             {
-                data[m] = model.Data.ReadElement(m);
+                throw new ArgumentOutOfRangeException(nameof(startRowIndex),
+                    $"Start row index {startRowIndex} is outside the table (0..{this.rowCount}).");
             }
 
-            ParquetSchema schema = CreateSchema();
-            DataField[] dataFields = schema.GetDataFields();
-            Dictionary<string, int> fieldNameToColumnIndex = dataFields.Select((field, idx) => new { field.Name, idx })
-                                                                 .ToDictionary(x => x.Name, x => x.idx);
+            if (rowCount < 0 || startRowIndex + rowCount > this.rowCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(rowCount),
+                    $"Row window [{startRowIndex}, {startRowIndex + rowCount}) is outside the table (0..{this.rowCount}).");
+            }
 
-            int rowCount = indices.Count;
-            // Keep an object buffer per column, then cast to typed arrays in one pass.
-            var columnBuffers = new object[dataFields.Length][];
-            for (int columnIndex = 0; columnIndex < dataFields.Length; columnIndex++)
+            // Build each row once and write values directly into their column buffers.
+            var columnBuffers = new object[this.dataFields.Length][];
+            for (int columnIndex = 0; columnIndex < this.dataFields.Length; columnIndex++)
             {
                 columnBuffers[columnIndex] = new object[rowCount];
             }
 
-            // Build each row once and write values directly into their column buffers.
-            for (int rowIndex = 0; rowIndex < rowCount; rowIndex++)
+            for (int row = 0; row < rowCount; row++)
             {
-                var row = PopulateRow(indices[rowIndex], dataFields.Length, variableValueCounts, data, fieldNameToColumnIndex);
-                for (int columnIndex = 0; columnIndex < dataFields.Length; columnIndex++)
+                int[] index = this.ComputeRowIndex(startRowIndex + row);
+                object[] rowValues = this.PopulateRow(index, this.dataFields.Length);
+                for (int columnIndex = 0; columnIndex < this.dataFields.Length; columnIndex++)
                 {
-                    columnBuffers[columnIndex][rowIndex] = row[columnIndex];
+                    columnBuffers[columnIndex][row] = rowValues[columnIndex];
                 }
             }
 
-            var columns = new DataColumn[dataFields.Length];
+            var columns = new DataColumn[this.dataFields.Length];
 
             // Convert object buffers to field-typed arrays required by DataColumn.
-            for (int columnIndex = 0; columnIndex < dataFields.Length; columnIndex++)
+            for (int columnIndex = 0; columnIndex < this.dataFields.Length; columnIndex++)
             {
-                Array typedValues = ConvertToTypedArray(dataFields[columnIndex], columnBuffers[columnIndex]);
-                columns[columnIndex] = new DataColumn(dataFields[columnIndex], typedValues);
+                Array typedValues = ConvertToTypedArray(this.dataFields[columnIndex], columnBuffers[columnIndex]);
+                columns[columnIndex] = new DataColumn(this.dataFields[columnIndex], typedValues);
             }
 
             return columns;
@@ -155,11 +195,13 @@ namespace PCAxis.Serializers.Parquet
         private ParquetSchema CreateSchema()
         {
             var dataFields = new List<DataField>();
-            int variableCount = model.Meta.Variables.Count;
+            var usedColumnNames = new HashSet<string>(StringComparer.Ordinal);
 
-            for (int i = 0; i < variableCount; i++)
+            for (int i = 0; i < this.variables.Length; i++)
             {
-                var variable = model.Meta.Variables[i];
+                var variable = this.variables[i];
+                int before = dataFields.Count;
+
                 if (variable.IsContentVariable && variable.Values.Count > 1)
                 {
                     AddContentVariableFields(dataFields, variable);
@@ -167,6 +209,21 @@ namespace PCAxis.Serializers.Parquet
                 else
                 {
                     AddNonContentVariableFields(dataFields, variable);
+                }
+
+                // Fail fast on empty or colliding generated column names (e.g. a
+                // content variable code that matches another variable's name, or
+                // two time variables both emitting a "timestamp" column) instead
+                // of producing an invalid schema.
+                for (int k = before; k < dataFields.Count; k++)
+                {
+                    string columnName = dataFields[k].Name;
+                    if (string.IsNullOrWhiteSpace(columnName) || !usedColumnNames.Add(columnName))
+                    {
+                        throw new InvalidOperationException(
+                            $"Generated Parquet column name '{columnName}' for variable '{variable.Name}' " +
+                            "is empty or duplicates an existing column. Variable names and codes must be unique and non-empty.");
+                    }
                 }
             }
 
@@ -226,25 +283,22 @@ namespace PCAxis.Serializers.Parquet
         /// </summary>
         /// <param name="index">The index representing the position of the row in the PXModel data.</param>
         /// <param name="fieldCount">The number of fields in the row schema.</param>
-        /// <param name="variableValueCounts">The counts of values for each variable in the model.</param>
-        /// <param name="data">The array containing the PXModel data.</param>
         /// <returns>The populated Parquet row.</returns>
-        private object[] PopulateRow(int[] index, int fieldCount, int[] variableValueCounts, double[] data, Dictionary<string, int> dataFieldIndices)
+        private object[] PopulateRow(int[] index, int fieldCount)
         {
-            int variableCount = model.Meta.Variables.Count;
             var row = new object[fieldCount];
 
-            for (int i = 0; i < variableCount; i++)
+            for (int i = 0; i < this.variables.Length; i++)
             {
-                var variable = model.Meta.Variables[i];
+                var variable = this.variables[i];
 
                 if (variable.IsContentVariable && variable.Values.Count > 0)
                 {
-                    PopulateContentVariableRow(index, variableValueCounts, data, row, dataFieldIndices, variable);
+                    PopulateContentVariableRow(index, row, variable, i);
                 }
                 else
                 {
-                    PopulateNonContentVariableRow(index, row, dataFieldIndices, variable, i);
+                    PopulateNonContentVariableRow(index, row, variable, i);
                 }
             }
 
@@ -254,12 +308,10 @@ namespace PCAxis.Serializers.Parquet
         /// Populates the row when there is only one Content
         /// </summary>
         /// <param name="index"></param>
-        /// <param name="variableValueCounts"></param>
-        /// <param name="data"></param>
         /// <param name="row"></param>
-        /// <param name="dataFieldIndices"></param>
         /// <param name="variable"></param>
-        private void PopulateContentVariableRow(int[] index, int[] variableValueCounts, double[] data, object[] row, Dictionary<string, int> dataFieldIndices, Variable variable)
+        /// <param name="varPos">The position of the variable in the variable list.</param>
+        private void PopulateContentVariableRow(int[] index, object[] row, Variable variable, int varPos)
         {
             for (int j = 0; j < variable.Values.Count; j++)
             {
@@ -278,30 +330,33 @@ namespace PCAxis.Serializers.Parquet
                     symbolColumnName = "value_symbol"; // if there is only one Content
                 }
 
-                int columnIndex = dataFieldIndices[columnName];
-                int symbolColumnIndex = dataFieldIndices[symbolColumnName]; // Get index of the symbol column
+                int columnIndex = this.fieldIndexMap[columnName];
+                int symbolColumnIndex = this.fieldIndexMap[symbolColumnName]; // Get index of the symbol column
 
                 // Compute the exact data index for this content value by cloning the
                 // multi-dimensional index, setting the content variable coordinate to j,
                 // and converting to the linear data index. This avoids assumptions about
                 // dimension ordering or stride between content values.
-                int varPos = model.Meta.Variables.IndexOf(variable);
                 int[] indexForValue = (int[])index.Clone();
                 indexForValue[varPos] = j;
-                int dataIndexForValue = ParquetBuilder.GetDataIndex(indexForValue, variableValueCounts);
+                int dataIndexForValue = GetDataIndex(indexForValue, this.variableValueCounts);
 
-                if (dataIndexForValue >= 0 && dataIndexForValue < data.Length)
+                if (dataIndexForValue < 0 || dataIndexForValue >= this.data.Length)
                 {
-                    if (dataSymbolMap.ContainsKey(data[dataIndexForValue]))
-                    {
-                        row[symbolColumnIndex] = dataSymbolMap[data[dataIndexForValue]]; // Set the symbol value
-                        row[columnIndex] = double.NaN; // Replace the value with double.NaN
-                    }
-                    else
-                    {
-                        row[columnIndex] = data[dataIndexForValue];
-                        row[symbolColumnIndex] = null; // No symbol
-                    }
+                    throw new InvalidOperationException(
+                        $"Data index {dataIndexForValue} for content value '{variable.Values[j].Code}' of variable '{variable.Name}' " +
+                        $"is outside the data matrix (size {this.data.Length}). The model data does not match its metadata.");
+                }
+
+                if (this.dataSymbolMap.ContainsKey(this.data[dataIndexForValue]))
+                {
+                    row[symbolColumnIndex] = this.dataSymbolMap[this.data[dataIndexForValue]]; // Set the symbol value
+                    row[columnIndex] = double.NaN; // Replace the value with double.NaN
+                }
+                else
+                {
+                    row[columnIndex] = this.data[dataIndexForValue];
+                    row[symbolColumnIndex] = null; // No symbol
                 }
             }
         }
@@ -312,12 +367,11 @@ namespace PCAxis.Serializers.Parquet
         /// </summary>
         /// <param name="index"></param>
         /// <param name="row"></param>
-        /// <param name="dataFieldIndices"></param>
         /// <param name="variable"></param>
-        /// <param name="i"></param>
-        private void PopulateNonContentVariableRow(int[] index, object[] row, Dictionary<string, int> dataFieldIndices, Variable variable, int i)
+        /// <param name="varPos">The position of the variable in the variable list.</param>
+        private void PopulateNonContentVariableRow(int[] index, object[] row, Variable variable, int varPos)
         {
-            var value = variable.Values[index[i]].Code;
+            var value = variable.Values[index[varPos]].Code;
 
             if (variable.IsTime)
             {
@@ -325,14 +379,14 @@ namespace PCAxis.Serializers.Parquet
                 // when the codes and values are not sorted ascending
                 if (variable.Values.IsCodesFictional)
                 {
-                    value = variable.Values[index[i]].Value;
+                    value = variable.Values[index[varPos]].Value;
                 }
-                row[dataFieldIndices[variable.Name]] = value;
-                row[dataFieldIndices["timestamp"]] = ParseTimeScale(value, variable.TimeScale);
+                row[this.fieldIndexMap[variable.Name]] = value;
+                row[this.fieldIndexMap["timestamp"]] = ParseTimeScale(value, variable.TimeScale);
             }
             else
             {
-                row[dataFieldIndices[variable.Name]] = value;
+                row[this.fieldIndexMap[variable.Name]] = value;
             }
         }
 
@@ -346,8 +400,12 @@ namespace PCAxis.Serializers.Parquet
         /// <exception cref="ArgumentException">Thrown if an invalid TimeScaleType or value is provided.</exception>
         private DateTime ParseTimeScale(string value, TimeScaleType timeScaleType)
         {
+            // Cache per time scale as well, so the same value string under two
+            // different time scales can never collide in the cache.
+            string cacheKey = timeScaleType + "|" + value;
+
             // Check cache first
-            if (parseCache.TryGetValue(value, out DateTime cachedDate))
+            if (parseCache.TryGetValue(cacheKey, out DateTime cachedDate))
             {
                 return cachedDate;
             }
@@ -374,7 +432,7 @@ namespace PCAxis.Serializers.Parquet
                     throw new ArgumentException("Invalid TimeScaleType or value.");
             }
 
-            parseCache[value] = parsedDate;
+            parseCache[cacheKey] = parsedDate;
             return parsedDate;
         }
 
@@ -467,18 +525,6 @@ namespace PCAxis.Serializers.Parquet
 
 
         /// <summary>
-        /// Retrieves the variable value counts from the PXModel.
-        /// </summary>
-        /// <returns>An array of integers representing the counts of values for each variable in the model.</returns>
-        private int[] GetVariableValueCounts()
-        {
-            return model.Meta.Variables
-                .Select(v => v.Values.Count)
-                .ToArray();
-        }
-
-
-        /// <summary>
         /// Returns the point in the matrix based on which coordinate is supplied. This is based on standard row-major order algorithm.
         /// https://en.wikipedia.org/wiki/Row-_and_column-major_order
         /// </summary>
@@ -506,6 +552,8 @@ namespace PCAxis.Serializers.Parquet
 
         /// <summary>
         /// Rearranges the values in the PXModel based on the variable descriptions.
+        /// The method does not modify the model passed in; the pivot operation
+        /// returns a copy when reordering is needed.
         /// </summary>
         /// <param name="model">The PXModel to be rearranged.</param>
         /// <returns>The rearranged PXModel.</returns>
@@ -520,76 +568,111 @@ namespace PCAxis.Serializers.Parquet
             {
                 pivotDescriptions.Add(new PivotDescription(model.Meta.ContentVariable.Name, PlacementType.Heading));
             }
-            else
-            {
-                // There is no explicit content in a lot of PX Files. Let's fake it.
-                // There must be a better way than this. Paxiom should have handled this.
-
-                if (model.Meta.ContentVariable == null)
-                {
-                    var virtualContent = new Variable();
-                    var virtualContentValue = new Value();
-
-                    // Instead of using ContentsCode/ContentsValue. "value" is simpler.
-                    virtualContent.Name = "value";
-                    virtualContent.IsContentVariable = true;
-
-                    virtualContentValue.Value = model.Meta.Contents;
-
-                    virtualContent.Values.Add(virtualContentValue);
-
-                    model.Meta.AddVariable(virtualContent);
-                    model.Meta.ContentVariable = virtualContent;
-
-                    pivotDescriptions.Add(new PivotDescription(model.Meta.ContentVariable.Name, PlacementType.Heading));
-                }
-            }
+            // When the model has no content variable, every variable is pivoted to
+            // the stub. The synthetic single-value content column is then created
+            // locally by CreateVariableList, without touching the caller's metadata.
 
             return new Pivot().Execute(model, pivotDescriptions.ToArray());
         }
 
 
         /// <summary>
-        /// Generates the data point indices for the Parquet table based on the data and variable value counts specified.
+        /// Returns all variables of the (pivoted) model. When the model has no
+        /// content variable, a synthetic single-value content variable named
+        /// "value" is appended so the table still gets its value/value_symbol
+        /// columns. The caller's model metadata is never modified.
+        /// </summary>
+        /// <param name="model">The pivoted PXModel.</param>
+        /// <returns>The variables to build the table from.</returns>
+        private static Variable[] CreateVariableList(PXModel model)
+        {
+            var variables = new List<Variable>(model.Meta.Variables);
+
+            if (model.Meta.ContentVariable == null)
+            {
+                // There is no explicit content in a lot of PX Files. Let's fake one
+                // locally instead of modifying the caller's metadata.
+                var virtualContent = new Variable("value", PlacementType.Heading)
+                {
+                    IsContentVariable = true,
+                    Elimination = false
+                };
+
+                var virtualContentValue = new Value();
+                // Instead of using ContentsCode/ContentsValue. "value" is simpler.
+                virtualContentValue.Value = model.Meta.Contents;
+                virtualContent.Values.Add(virtualContentValue);
+
+                variables.Add(virtualContent);
+            }
+
+            return variables.ToArray();
+        }
+
+
+        /// <summary>
+        /// Reads the flattened data matrix of the model.
+        /// </summary>
+        /// <param name="model">The pivoted PXModel.</param>
+        /// <returns>An array containing all data elements in row-major order.</returns>
+        private static double[] ReadData(PXModel model)
+        {
+            int matrixSize = model.Data.MatrixColumnCount * model.Data.MatrixRowCount;
+            double[] data = new double[matrixSize];
+
+            for (int m = 0; m < matrixSize; m++)
+            {
+                data[m] = model.Data.ReadElement(m);
+            }
+
+            return data;
+        }
+
+
+        /// <summary>
+        /// Computes the total number of output rows. Multi-valued content
+        /// variables count as one dimension (one row per combination of the
+        /// other variables), since each of their values becomes its own column.
         /// </summary>
         /// <param name="variableValueCounts">An array of integers representing the counts of values for each variable.</param>
-        /// <returns>A list of integer arrays representing the data point indices.</returns>
-        private static List<int[]> GenerateDataPointIndices(int[] variableValueCounts, bool[] isContentMulti)
+        /// <param name="isContentMulti">A mask indicating which variables are multi-valued content variables.</param>
+        /// <returns>The total number of rows.</returns>
+        private static int ComputeRowCount(int[] variableValueCounts, bool[] isContentMulti)
         {
-            int variableCount = variableValueCounts.Length;
-
-            // Effective counts treat multi-valued content variables as having count 1
-            // so that rows correspond to combinations of the other variables only.
-            int[] effectiveCounts = new int[variableCount];
-            for (int i = 0; i < variableCount; i++)
-            {
-                effectiveCounts[i] = (isContentMulti != null && i < isContentMulti.Length && isContentMulti[i]) ? 1 : variableValueCounts[i];
-            }
-
             int totalDataPoints = 1;
-            for (int i = variableCount - 1; i >= 0; i--)
+
+            for (int i = variableValueCounts.Length - 1; i >= 0; i--)
             {
-                totalDataPoints *= effectiveCounts[i];
+                int effectiveCount = (isContentMulti != null && i < isContentMulti.Length && isContentMulti[i])
+                    ? 1
+                    : variableValueCounts[i];
+                totalDataPoints *= effectiveCount;
             }
 
-            List<int[]> dataPointIndices = new List<int[]>(totalDataPoints);
+            return totalDataPoints;
+        }
 
-            for (int dataIndex = 0; dataIndex < totalDataPoints; dataIndex++)
+
+        /// <summary>
+        /// Computes the multi-dimensional variable index for a linear row number.
+        /// </summary>
+        /// <param name="linearIndex">The linear row number.</param>
+        /// <returns>An index array with one coordinate per variable.</returns>
+        private int[] ComputeRowIndex(int linearIndex)
+        {
+            int[] indices = new int[this.variables.Length];
+
+            int tempIndex = linearIndex;
+            for (int variableIndex = 0; variableIndex < this.variables.Length; variableIndex++)
             {
-                int[] indices = new int[variableCount];
-
-                int tempIndex = dataIndex;
-                for (int variableIndex = 0; variableIndex < variableCount; variableIndex++)
-                {
-                    // For multi-valued content variables effectiveCounts will be 1 so this yields 0.
-                    indices[variableIndex] = tempIndex % effectiveCounts[variableIndex];
-                    tempIndex /= effectiveCounts[variableIndex];
-                }
-
-                dataPointIndices.Add(indices);
+                // For multi-valued content variables the effective count is 1, so
+                // this yields 0; each of their values is emitted as its own column.
+                int effectiveCount = this.isContentMulti[variableIndex] ? 1 : this.variableValueCounts[variableIndex];
+                indices[variableIndex] = tempIndex % effectiveCount;
+                tempIndex /= effectiveCount;
             }
 
-            return dataPointIndices;
+            return indices;
         }
     }
 }

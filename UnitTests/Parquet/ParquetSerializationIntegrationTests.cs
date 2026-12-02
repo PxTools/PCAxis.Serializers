@@ -14,6 +14,12 @@ using PCAxis.Serializers;
 
 namespace UnitTests.Parquet
 {
+    // DoNotParallelize: these tests build and pivot PX models via PXFileBuilder
+    // and ParquetBuilder. PCAxis has shared state that is not safe under
+    // concurrent builds (see also the DoNotParallelize guard on
+    // UnitTests/JsonStat/TestAllFiles), and the corpus tests must not race with
+    // the defensive tests on the shared output directory.
+    [DoNotParallelize]
     [TestClass]
     [DeploymentItem("TestFiles", "TestFiles")]
     public class ParquetSerializationIntegrationTests
@@ -60,7 +66,7 @@ namespace UnitTests.Parquet
             Assert.AreEqual(numberOfColsInPx, numberOfColsInParq, $"Mismatch in column number for {fileNameWithoutExtension}.parquet.");
         }
 
-        [TestMethod, Description("Tests correct ordering of time variable (pxfile: 16216.px)")]
+        [TestMethod, Description("Tests correct ordering of time variable (pxfile: 14216.px)")]
         [DeploymentItem("TestFiles/14216.px")]
         public async Task TestTimeVariableOrdering()
         {
@@ -106,6 +112,14 @@ namespace UnitTests.Parquet
                 {
                     numberOfCols++;
                 }
+            }
+
+            if (model.Meta.ContentVariable == null)
+            {
+                // Models without a content variable get a synthesized single-value
+                // content pair ("value" + "value_symbol"), built locally by the
+                // serializer without modifying the model.
+                numberOfCols += 2;
             }
 
             return numberOfCols;
